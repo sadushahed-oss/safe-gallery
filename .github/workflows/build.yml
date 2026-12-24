@@ -1,0 +1,232 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Create project files
+        run: |
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "SafeGallery"
+          include ":app"
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins {
+              id "com.android.application" version "8.7.3" apply false
+              id "org.jetbrains.kotlin.android" version "2.0.21" apply false
+          }
+          EOF
+          mkdir -p app
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id "com.android.application"
+              id "org.jetbrains.kotlin.android"
+          }
+          android {
+              namespace "com.safegallery.app"
+              compileSdk 35
+              defaultConfig {
+                  applicationId "com.safegallery.app"
+                  minSdk 30
+                  targetSdk 34
+                  versionCode 1
+                  versionName "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+              <application
+                  android:label="Safe Gallery"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/safegallery/app
+          cat > app/src/main/java/com/safegallery/app/MainActivity.kt <<'EOF'
+          package com.safegallery.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.ContentUris
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.hardware.biometrics.BiometricManager.Authenticators
+          import android.hardware.biometrics.BiometricPrompt
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.CancellationSignal
+          import android.provider.MediaStore
+          import android.util.Size
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.*
+          import java.util.concurrent.Executors
+
+          class MainActivity : Activity() {
+              private var unlocked = false
+              private var authenticating = false
+              private val photos = mutableListOf<Uri>()
+              private val worker = Executors.newFixedThreadPool(4)
+              private lateinit var grid: GridView
+              private lateinit var viewer: ImageView
+              private lateinit var lockButton: Button
+
+              override fun onCreate(state: Bundle?) {
+                  super.onCreate(state)
+                  window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+                  grid = GridView(this).apply {
+                      numColumns = 3
+                      horizontalSpacing = 4
+                      verticalSpacing = 4
+                      setOnItemClickListener { _, _, i, _ -> open(photos[i]) }
+                  }
+                  viewer = ImageView(this).apply {
+                      setBackgroundColor(Color.BLACK)
+                      visibility = View.GONE
+                      setOnClickListener { visibility = View.GONE }
+                  }
+                  lockButton = Button(this).apply {
+                      text = "Unlock"
+                      setOnClickListener { authenticate() }
+                  }
+                  val root = FrameLayout(this)
+                  root.addView(grid)
+                  root.addView(viewer)
+                  root.addView(lockButton, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.CENTER))
+                  setContentView(root)
+                  showLocked()
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  if (!unlocked && !authenticating) authenticate()
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  if (!authenticating) showLocked()
+              }
+
+              private fun showLocked() {
+                  unlocked = false
+                  grid.visibility = View.INVISIBLE
+                  viewer.visibility = View.GONE
+                  viewer.setImageDrawable(null)
+                  lockButton.visibility = View.VISIBLE
+              }
+
+              private fun authenticate() {
+                  if (authenticating) return
+                  authenticating = true
+                  val prompt = BiometricPrompt.Builder(this)
+                      .setTitle("Safe Gallery")
+                      .setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK or Authenticators.DEVICE_CREDENTIAL)
+                      .build()
+                  prompt.authenticate(CancellationSignal(), mainExecutor,
+                      object : BiometricPrompt.AuthenticationCallback() {
+                          override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                              authenticating = false
+                              unlocked = true
+                              lockButton.visibility = View.GONE
+                              grid.visibility = View.VISIBLE
+                              askOrLoad()
+                          }
+                          override fun onAuthenticationError(code: Int, message: CharSequence) {
+                              authenticating = false
+                              Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                          }
+                      })
+              }
+
+              private fun permission() =
+                  if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+                  else Manifest.permission.READ_EXTERNAL_STORAGE
+
+              private fun allowed(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
+
+              private fun canRead() = allowed(permission()) ||
+                  (Build.VERSION.SDK_INT >= 34 && allowed(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED))
+
+              private fun askOrLoad() {
+                  if (canRead()) load() else requestPermissions(arrayOf(permission()), 1)
+              }
+
+              override fun onRequestPermissionsResult(code: Int, p: Array<out String>, r: IntArray) {
+                  if (canRead()) load()
+                  else Toast.makeText(this, "Photo permission is needed", Toast.LENGTH_LONG).show()
+              }
+
+              private fun load() {
+                  photos.clear()
+                  val table = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                  contentResolver.query(table, arrayOf(MediaStore.Images.Media._ID), null, null,
+                      MediaStore.Images.Media.DATE_ADDED + " DESC")?.use { c ->
+                      while (c.moveToNext()) photos.add(ContentUris.withAppendedId(table, c.getLong(0)))
+                  }
+                  grid.adapter = object : BaseAdapter() {
+                      override fun getCount() = photos.size
+                      override fun getItem(i: Int) = photos[i]
+                      override fun getItemId(i: Int) = i.toLong()
+                      override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+                          val side = resources.displayMetrics.widthPixels / 3
+                          val image = old as? ImageView ?: ImageView(this@MainActivity).apply {
+                              layoutParams = AbsListView.LayoutParams(-1, side)
+                              scaleType = ImageView.ScaleType.CENTER_CROP
+                          }
+                          val uri = photos[i]
+                          image.tag = uri
+                          image.setImageDrawable(null)
+                          worker.execute {
+                              val bitmap = runCatching { contentResolver.loadThumbnail(uri, Size(side, side), null) }.getOrNull()
+                              image.post { if (image.tag == uri) image.setImageBitmap(bitmap) }
+                          }
+                          return image
+                      }
+                  }
+              }
+
+              private fun open(uri: Uri) {
+                  viewer.setImageDrawable(null)
+                  viewer.visibility = View.VISIBLE
+                  worker.execute {
+                      val bitmap = runCatching { contentResolver.loadThumbnail(uri, Size(2048, 2048), null) }.getOrNull()
+                      viewer.post { if (unlocked) viewer.setImageBitmap(bitmap) }
+                  }
+              }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SafeGallery
+          path: app/build/outputs/apk/debug/app-debug.apk
