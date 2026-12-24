@@ -346,27 +346,81 @@ jobs:
 
               private fun menu() {
                   inMenu = true
-                  val box = LinearLayout(this).apply {
+                  val navy = Color.parseColor("#0F3D5E")
+                  window.statusBarColor = navy
+                  val d = resources.displayMetrics.density
+                  fun px(n: Int) = (n * d).toInt()
+                  fun text(s: String, size: Float, color: Int) = TextView(this).apply {
+                      text = s
+                      textSize = size
+                      setTextColor(color)
+                  }
+                  val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER
-                      setPadding(48, 48, 48, 48)
+                      setBackgroundColor(Color.WHITE)
                   }
-                  fun add(label: String, action: () -> Unit) {
-                      box.addView(Button(this).apply { text = label; setOnClickListener { action() } },
-                          LinearLayout.LayoutParams(-1, -2))
+                  root.addView(text("Safety Lock", 24f, Color.WHITE).apply {
+                      setBackgroundColor(navy)
+                      setPadding(px(20), px(20), px(20), px(20))
+                  })
+                  val row = LinearLayout(this).apply { setPadding(0, px(14), 0, px(14)) }
+                  fun shortcut(icon: String, label: String, action: () -> Unit) {
+                      val item = text(icon + "\n" + label, 14f, navy).apply {
+                          gravity = Gravity.CENTER
+                          setOnClickListener { action() }
+                      }
+                      row.addView(item, LinearLayout.LayoutParams(0, -2, 1f))
                   }
-                  add("Turn on App Lock") { turnOn() }
-                  add("Choose apps to lock") { apps() }
-                  add("Gallery") { gallery() }
-                  add("Change PIN") {
+                  shortcut("\uD83D\uDEE1\uFE0F", "Turn on") { turnOn() }
+                  shortcut("\uD83D\uDDBC\uFE0F", "Gallery") { gallery() }
+                  shortcut("\uD83D\uDD11", "Change PIN") {
                       asking = true
                       startActivityForResult(Intent(this, LockActivity::class.java).putExtra("change", true), 2)
                   }
-                  add("Turn off App Lock") {
+                  shortcut("\u23F9\uFE0F", "Turn off") {
                       stopService(Intent(this, LockService::class.java))
                       toast("App Lock is off")
                   }
-                  setContentView(box)
+                  root.addView(row)
+                  root.addView(text("Tap an app to lock it", 14f, Color.GRAY).apply { setPadding(px(20), px(8), 0, px(8)) })
+
+                  val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = packageManager.queryIntentActivities(query, 0)
+                      .filter { it.activityInfo.packageName != packageName }
+                      .distinctBy { it.activityInfo.packageName }
+                      .sortedBy { it.loadLabel(packageManager).toString().lowercase() }
+                  val adapter = object : BaseAdapter() {
+                      override fun getCount() = apps.size
+                      override fun getItem(i: Int) = apps[i]
+                      override fun getItemId(i: Int) = i.toLong()
+                      override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+                          val app = apps[i]
+                          val line = LinearLayout(this@MainActivity).apply {
+                              gravity = Gravity.CENTER_VERTICAL
+                              setPadding(px(20), px(12), px(20), px(12))
+                          }
+                          line.addView(ImageView(this@MainActivity).apply {
+                              setImageDrawable(app.loadIcon(packageManager))
+                          }, LinearLayout.LayoutParams(px(44), px(44)))
+                          line.addView(text(app.loadLabel(packageManager).toString(), 17f, Color.BLACK).apply {
+                              setPadding(px(16), 0, 0, 0)
+                          }, LinearLayout.LayoutParams(0, -2, 1f))
+                          val on = app.activityInfo.packageName in lockedApps()
+                          line.addView(text(if (on) "\uD83D\uDD12" else "\uD83D\uDD13", 22f, navy))
+                          return line
+                      }
+                  }
+                  val list = ListView(this)
+                  list.adapter = adapter
+                  list.setOnItemClickListener { _, _, i, _ ->
+                      val name = apps[i].activityInfo.packageName
+                      val set = lockedApps().toMutableSet()
+                      if (!set.remove(name)) set.add(name)
+                      prefs.edit().putStringSet("locked", set).apply()
+                      adapter.notifyDataSetChanged()
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
               }
 
               override fun onResume() {
@@ -391,27 +445,6 @@ jobs:
                       startForegroundService(Intent(this, LockService::class.java))
                       toast("App Lock is on")
                   }
-              }
-
-              private fun apps() {
-                  inMenu = false
-                  val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                  val list = packageManager.queryIntentActivities(intent, 0)
-                      .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }
-                      .filter { it.first != packageName }
-                      .distinctBy { it.first }
-                      .sortedBy { it.second.lowercase() }
-                  val view = ListView(this)
-                  view.choiceMode = ListView.CHOICE_MODE_MULTIPLE
-                  view.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, list.map { it.second })
-                  val locked = lockedApps()
-                  list.forEachIndexed { i, app -> view.setItemChecked(i, app.first in locked) }
-                  view.setOnItemClickListener { _, _, i, _ ->
-                      val set = lockedApps().toMutableSet()
-                      if (view.isItemChecked(i)) set.add(list[i].first) else set.remove(list[i].first)
-                      prefs.edit().putStringSet("locked", set).apply()
-                  }
-                  setContentView(view)
               }
 
               private fun photoPermission() =
