@@ -12,6 +12,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1
       - name: Create project files
         run: |
           cat > settings.gradle <<'EOF'
@@ -176,6 +180,7 @@ jobs:
               private var first: String? = null
               private var setting = false
               private var pattern = true
+              private var password = false
               private lateinit var header: TextView
 
               override fun onCreate(state: Bundle?) {
@@ -183,6 +188,7 @@ jobs:
                   window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                   setting = !hasPin() || intent.getBooleanExtra("change", false)
                   pattern = setting || prefs.getString("type", "pin") == "pattern"
+                  password = !setting && prefs.getString("type", "pin") == "password"
                   show()
               }
 
@@ -196,7 +202,7 @@ jobs:
                   header = TextView(this).apply {
                       textSize = 22f
                       gravity = Gravity.CENTER
-                      text = (if (setting) "New " else "Enter ") + if (pattern) "pattern" else "PIN"
+                      text = (if (setting) "New " else "Enter ") + if (pattern) "pattern" else if (password) "password" else "PIN"
                   }
                   box.addView(header)
                   fun button(label: String, action: () -> Unit) {
@@ -207,14 +213,18 @@ jobs:
                       box.addView(PatternView(this) { enter(it) }, LinearLayout.LayoutParams(side, side))
                   } else {
                       val input = EditText(this).apply {
-                          inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                          inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                              else InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
                           gravity = Gravity.CENTER
                       }
                       box.addView(input, LinearLayout.LayoutParams(-1, -2))
                       button("OK") { enter(input.text.toString()); input.setText("") }
                   }
-                  if (setting) button(if (pattern) "Use PIN instead" else "Use pattern instead") { pattern = !pattern; show() }
-                  else button("Fingerprint") { fingerprint() }
+                  if (setting) button(if (pattern) "Use PIN instead" else if (password) "Use pattern instead" else "Use password instead") {
+                      if (pattern) pattern = false else if (password) { password = false; pattern = true } else password = true
+                      show()
+                  }
+                  else if (prefs.getBoolean("finger", true)) button("Fingerprint") { fingerprint() }
                   setContentView(box)
               }
 
@@ -225,7 +235,7 @@ jobs:
                       else if (first == null) { first = code; header.text = "Enter it again" }
                       else if (first == code) {
                           savePin(code)
-                          prefs.edit().putString("type", if (pattern) "pattern" else "pin").apply()
+                          prefs.edit().putString("type", if (pattern) "pattern" else if (password) "password" else "pin").apply()
                           success()
                       } else { first = null; header.text = "Did not match. Try again" }
                   } else if (wait > 0) {
@@ -256,7 +266,7 @@ jobs:
 
               private fun success() {
                   prefs.edit().putInt("wrong", 0).putLong("waitUntil", 0).apply()
-                  intent.getStringExtra("pkg")?.let { LockService.unlocked = it }
+                  intent.getStringExtra("pkg")?.let { LockService.unlocked = it; LockService.leftAt = 0 }
                   setResult(RESULT_OK)
                   finish()
               }
@@ -282,7 +292,10 @@ jobs:
           import android.os.*
 
           class LockService : Service() {
-              companion object { var unlocked: String? = null }
+              companion object {
+                  var unlocked: String? = null
+                  var leftAt = 0L
+              }
 
               private val handler = Handler(Looper.getMainLooper())
               private var since = System.currentTimeMillis()
@@ -326,7 +339,10 @@ jobs:
                   since = now
                   val pkg = latest ?: return
                   if (pkg == packageName) return
-                  if (pkg != unlocked) unlocked = null
+                  if (pkg == unlocked) {
+                      if (leftAt > 0 && now - leftAt > prefs.getLong("relock", 0)) unlocked = null
+                      leftAt = 0
+                  } else if (leftAt == 0L) leftAt = now
                   if (pkg in lockedApps() && pkg != unlocked) {
                       startActivity(Intent(this, LockActivity::class.java).putExtra("pkg", pkg)
                           .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
@@ -361,12 +377,14 @@ jobs:
           import android.util.Size
           import android.view.*
           import android.widget.*
+          import java.io.File
           import java.util.concurrent.Executors
 
           class MainActivity : Activity() {
               private var unlocked = false
               private var asking = false
               private var inMenu = true
+              private var inViewer = false
               private val worker = Executors.newFixedThreadPool(4)
 
               override fun onCreate(state: Bundle?) {
@@ -424,10 +442,7 @@ jobs:
                   }
                   shortcut("\uD83D\uDEE1\uFE0F", "Turn on") { turnOn() }
                   shortcut("\uD83D\uDDBC\uFE0F", "Vault") { vault() }
-                  shortcut("\uD83D\uDD11", "Change lock") {
-                      asking = true
-                      startActivityForResult(Intent(this, LockActivity::class.java).putExtra("change", true), 2)
-                  }
+                  shortcut("\u2699\uFE0F", "Settings") { settings() }
                   shortcut("\u23F9\uFE0F", "Turn off") {
                       stopService(Intent(this, LockService::class.java))
                       toast("App Lock is off")
@@ -543,6 +558,7 @@ jobs:
               }
 
               private fun vault() {
+                  inViewer = false
                   val files = vaultDir().listFiles()?.sortedByDescending { it.name } ?: emptyList()
                   val view = grid(files, emptySet()) { file, side ->
                       val data = readVault(file)
@@ -551,15 +567,57 @@ jobs:
                       val options = BitmapFactory.Options().apply { inSampleSize = maxOf(1, bounds.outWidth / side) }
                       BitmapFactory.decodeByteArray(data, 0, data.size, options)
                   }
-                  view.setOnItemClickListener { _, _, i, _ ->
-                      AlertDialog.Builder(this).setMessage("Move back to gallery?")
-                          .setPositiveButton("Restore") { _, _ ->
-                              if (!restore(files[i])) toast("Restore failed")
-                              vault()
-                          }
-                          .setNegativeButton("Cancel", null).show()
-                  }
+                  view.setOnItemClickListener { _, _, i, _ -> show(files[i]) }
                   screen("+ Add photos (" + files.size + " hidden)", view) { picker() }
+              }
+
+              private fun show(file: File) {
+                  val image = ImageView(this).apply { setBackgroundColor(Color.BLACK) }
+                  screen("Restore to gallery", image) {
+                      if (!restore(file)) toast("Restore failed")
+                      vault()
+                  }
+                  inViewer = true
+                  worker.execute {
+                      val bitmap = runCatching {
+                          val data = readVault(file)
+                          val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                          BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+                          val options = BitmapFactory.Options().apply {
+                              inSampleSize = maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 2048)
+                          }
+                          BitmapFactory.decodeByteArray(data, 0, data.size, options)
+                      }.getOrNull()
+                      image.post { image.setImageBitmap(bitmap) }
+                  }
+              }
+
+              private fun settings() {
+                  inMenu = false
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                  }
+                  box.addView(Switch(this).apply {
+                      text = "Fingerprint unlock"
+                      textSize = 18f
+                      isChecked = prefs.getBoolean("finger", true)
+                      setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("finger", on).apply() }
+                  }, LinearLayout.LayoutParams(-1, -2))
+                  box.addView(Switch(this).apply {
+                      text = "Re-lock after 1 minute (off: at once)"
+                      textSize = 18f
+                      isChecked = prefs.getLong("relock", 0) > 0
+                      setOnCheckedChangeListener { _, on -> prefs.edit().putLong("relock", if (on) 60000L else 0L).apply() }
+                  }, LinearLayout.LayoutParams(-1, -2))
+                  box.addView(Button(this).apply {
+                      text = "Change lock (pattern / PIN / password)"
+                      setOnClickListener {
+                          asking = true
+                          startActivityForResult(Intent(this@MainActivity, LockActivity::class.java).putExtra("change", true), 2)
+                      }
+                  })
+                  setContentView(box)
               }
 
               private fun picker() {
@@ -601,7 +659,7 @@ jobs:
               }
 
               override fun onBackPressed() {
-                  if (inMenu) finish() else menu()
+                  if (inViewer) vault() else if (inMenu) finish() else menu()
               }
           }
           EOF
